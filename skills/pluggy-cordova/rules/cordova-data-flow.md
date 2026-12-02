@@ -59,8 +59,28 @@ const client = new PluggyClient({
   clientSecret: process.env.PLUGGY_CLIENT_SECRET, // server-side only
 });
 
+// Issue the connect token with clientUserId taken from the session,
+// never from the request body, so the Item records who created it.
+app.post('/api/token', requireAuth, async (req, res) => {
+  const { accessToken } = await client.createConnectToken(undefined, {
+    clientUserId: req.user.id,
+  });
+  res.json({ accessToken });
+});
+
+// POST /api/pluggy/items (requireAuth) → registerItem(req.user.id, req.body.itemId)
 export async function registerItem(userId, itemId) {
-  await db.items.insert({ userId, itemId });
+  // The itemId comes from the device: prove this user created it before storing it.
+  const item = await client.fetchItem(itemId).catch(() => null);
+  if (!item || item.clientUserId !== userId) {
+    throw new NotFoundError('Item not found');
+  }
+
+  // items.itemId is UNIQUE: a second claim on the same Item fails instead of re-assigning it.
+  const inserted = await db.items.insertIfAbsent({ userId, itemId });
+  if (!inserted && (await db.items.findOne({ itemId })).userId !== userId) {
+    throw new NotFoundError('Item not found');
+  }
   // Don't fetch transactions here — subscribe to the
   // item/updated webhook and fetch when initial sync finishes.
 }
@@ -76,8 +96,8 @@ export async function registerItem(userId, itemId) {
 ### The flow after `onSuccess`
 
 1. `onSuccess({ item })` fires in the WebView.
-2. WebView posts `item.id` to your backend.
-3. Backend persists `{ userId, itemId }`.
+2. WebView posts `item.id` to your backend (authenticated request).
+3. Backend fetches the Item, checks its `clientUserId` matches the session user, then persists `{ userId, itemId }` (unique on `itemId`).
 4. Backend subscribes to the `item/updated` webhook (one-time setup, not per-item).
 5. When the webhook fires for this item, the backend pulls fresh data using the API key.
 6. The Cordova app reads the synced data from **your** backend, not from `api.pluggy.ai`.

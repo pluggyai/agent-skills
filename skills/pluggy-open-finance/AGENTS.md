@@ -2,7 +2,7 @@
 
 This document contains all rules for best practices for open finance data retrieval and management.
 
-> **Generated:** 2026-01-24
+> **Generated:** 2026-12-02
 > **Total Rules:** 8
 
 ## Table of Contents
@@ -374,10 +374,18 @@ const connectToken = await client.createConnectToken({
 ### Webhook Handler
 
 ```typescript
-app.post('/api/webhooks/pluggy', async (req, res) => {
+// Keep the raw body: the signature is computed over it
+app.post('/api/webhooks/pluggy', express.raw({ type: 'application/json' }), async (req, res) => {
+  // Authenticate the sender before acknowledging or queuing anything.
+  // verifyPluggySignature checks X-Pluggy-Signature (see the pluggy-integration webhook-setup rule).
+  if (!verifyPluggySignature(req.body, req.get('x-pluggy-signature'))) {
+    return res.status(401).json({ error: 'Invalid signature' });
+  }
+
   // Respond quickly (within 5 seconds)
   res.status(200).json({ received: true });
 
+  // The body is a hint only: data is re-fetched from the Pluggy API
   const {
     event,
     itemId,
@@ -385,12 +393,17 @@ app.post('/api/webhooks/pluggy', async (req, res) => {
     transactionIds,
     createdTransactionsLink,
     transactionsCreatedAtFrom,
-  } = req.body;
+  } = JSON.parse(req.body.toString());
+
+  // Only process Items you stored for one of your users
+  const item = await db.items.findUnique({ where: { pluggyItemId: itemId } });
+  if (!item) return;
 
   // Queue for background processing
   await dataQueue.add('process-webhook', {
     event,
-    itemId,
+    itemId: item.pluggyItemId,
+    userId: item.userId,
     accountId,
     transactionIds,
     createdTransactionsLink,
@@ -460,7 +473,8 @@ For **transactions** - use the specific transaction webhook events:
 ```typescript
 async function processTransactionEvent(
   event: string,
-  itemId: string,
+  itemId: string, // from the stored Item, not the webhook body
+  userId: string,
   accountId: string,
   transactionIds?: string[],
   createdTransactionsLink?: string,
@@ -479,12 +493,12 @@ async function processTransactionEvent(
 
     case 'transactions/updated':
       // Refetch specific transactions that were modified
-      await updateTransactions(itemId, accountId, transactionIds);
+      await updateTransactions(itemId, userId, transactionIds);
       break;
 
     case 'transactions/deleted':
-      // Remove specific transactions from your database
-      await deleteTransactions(transactionIds);
+      // Remove specific transactions, scoped to this Item and its owner
+      await deleteTransactions(itemId, userId, transactionIds);
       break;
   }
 }
@@ -497,9 +511,15 @@ async function syncNewTransactions(
   transactionsCreatedAtFrom?: string
 ) {
   if (createdTransactionsLink) {
-    // Option 1: Use the provided link (recommended - most efficient)
-    const response = await fetch(createdTransactionsLink, {
+    // Option 1: Use the provided link (recommended - most efficient).
+    // Never send the API key anywhere but the Pluggy API.
+    const url = new URL(createdTransactionsLink);
+    if (url.protocol !== 'https:' || url.origin !== 'https://api.pluggy.ai') {
+      throw new Error('Untrusted createdTransactionsLink');
+    }
+    const response = await fetch(url, {
       headers: { 'X-API-KEY': apiKey },
+      redirect: 'error', // a redirect would forward the API key elsewhere
     });
     const { results } = await response.json();
 
@@ -540,28 +560,31 @@ async function syncNewTransactions(
 // Update specific transactions that were modified
 async function updateTransactions(
   itemId: string,
-  accountId: string,
+  userId: string,
   transactionIds?: string[]
 ) {
   if (!transactionIds?.length) return;
 
-  // Fetch each transaction by ID
+  // Fetch each transaction by ID; only rows of this Item and owner are touched
   for (const transactionId of transactionIds) {
     const transaction = await client.fetchTransaction(transactionId);
-    await db.transactions.upsert({
-      where: { id: transactionId },
-      update: transaction,
-      create: { ...transaction, itemId, accountId },
+    await db.transactions.updateMany({
+      where: { id: transactionId, itemId, userId },
+      data: transaction,
     });
   }
 }
 
-// Delete specific transactions
-async function deleteTransactions(transactionIds?: string[]) {
+// Delete specific transactions - never filter by id alone
+async function deleteTransactions(
+  itemId: string,
+  userId: string,
+  transactionIds?: string[]
+) {
   if (!transactionIds?.length) return;
 
   await db.transactions.deleteMany({
-    where: { id: { in: transactionIds } },
+    where: { id: { in: transactionIds }, itemId, userId },
   });
 }
 ```
