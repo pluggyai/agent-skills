@@ -49,14 +49,23 @@ async function checkItemAndHandleMFA(itemId: string) {
 
 ```typescript
 // API endpoint to submit MFA response
-app.post('/api/items/:itemId/mfa', async (req, res) => {
-  const { itemId } = req.params;
-  const { mfaValue } = req.body;
+app.post('/api/items/:itemId/mfa', requireAuth, async (req, res) => {
+  // Only the user who owns the Item may answer its MFA challenge
+  const stored = await db.items.findFirst({
+    where: { pluggyItemId: req.params.itemId, userId: req.user.id },
+  });
+  if (!stored) return res.status(404).json({ error: 'Item not found' });
+
+  // Answer the active challenge, using the parameter name Pluggy asked for
+  const item = await client.fetchItem(stored.pluggyItemId);
+  if (item.status !== 'WAITING_USER_INPUT' || !item.parameter) {
+    return res.status(409).json({ error: 'No MFA challenge pending' });
+  }
 
   try {
     // Submit MFA response to Pluggy
-    await client.updateItemMFA(itemId, {
-      parameter: mfaValue,
+    await client.updateItemMFA(item.id, {
+      [item.parameter.name]: req.body.mfaValue,
     });
 
     res.json({ success: true, message: 'MFA submitted' });

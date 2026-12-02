@@ -46,96 +46,148 @@ const webhook = await client.createWebhook({
 ```typescript
 // 2. Handle webhook in your backend
 // pages/api/webhooks/pluggy.ts (Next.js example)
+import { createHmac, timingSafeEqual } from 'crypto';
+
+// The signature is computed over the raw body, so disable the JSON body parser
+export const config = { api: { bodyParser: false } };
+
+async function readRawBody(req): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+// X-Pluggy-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">
+// The signing secret is generated in the Dashboard (Webhooks section).
+function verifyPluggySignature(rawBody: Buffer, header?: string): boolean {
+  if (!header) return false;
+  const parts = Object.fromEntries(header.split(',').map((p) => p.split('=')));
+  const t = Number(parts.t);
+  if (!t || Math.abs(Date.now() / 1000 - t) > 300) return false; // reject replays
+
+  const expected = createHmac('sha256', process.env.PLUGGY_WEBHOOK_SECRET)
+    .update(`${t}.${rawBody}`)
+    .digest();
+  const received = Buffer.from(parts.v1 ?? '', 'hex');
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  // Authenticate the sender BEFORE acknowledging or queuing anything
+  const rawBody = await readRawBody(req);
+  if (!verifyPluggySignature(rawBody, req.headers['x-pluggy-signature'])) {
+    return res.status(401).json({ error: 'Invalid signature' });
+  }
+
+  // The body is only a hint: never trust its data, re-fetch from the Pluggy API
+  const { event, eventId, itemId, accountId, transactionIds, createdTransactionsLink } =
+    JSON.parse(rawBody.toString());
+
   // Respond quickly (within 5 seconds) - process async
   res.status(200).json({ received: true });
 
-  const { event, eventId, itemId, error, triggeredBy } = req.body;
+  // Only process Items you created and stored for one of your users
+  const item = await db.items.findUnique({ where: { pluggyItemId: itemId } });
+  if (!item) return;
 
   // Queue for background processing
   await webhookQueue.add({
     event,
     eventId,
-    itemId,
-    error,
-    triggeredBy,
+    item: { id: item.pluggyItemId, userId: item.userId },
+    accountId,
+    transactionIds,
+    createdTransactionsLink, // validated before use, see syncNewTransactions
   });
 }
 
 // Background worker
-async function processWebhook(data: WebhookPayload) {
-  const { event, itemId, error, accountId, transactionIds, createdTransactionsLink } = data;
+async function processWebhook(data: WebhookJob) {
+  const { event, item, accountId, transactionIds, createdTransactionsLink } = data;
 
   switch (event) {
-    // Item events - sync entity data (accounts, investments, etc.)
+    // Item events - re-fetch the Item and its data from the API
     case 'item/created':
     case 'item/updated':
-      await syncEntityData(itemId);
+      await syncEntityData(item);
       break;
 
     case 'item/error':
-      await handleItemError(itemId, error);
+      // Read the error from GET /items/{id}, not from the webhook body
+      await handleItemError(await client.fetchItem(item.id));
       break;
 
     case 'item/waiting_user_input':
-      await notifyUserMFARequired(itemId);
+      await notifyUserMFARequired(item);
       break;
 
     case 'item/deleted':
-      await cleanupLocalData(itemId);
+      await cleanupLocalData(item);
       break;
 
     // Transaction events - handle separately from item events
     case 'transactions/created':
-      // Use the createdTransactionsLink to fetch new transactions
-      await syncNewTransactions(createdTransactionsLink);
+      await syncNewTransactions(item, accountId, createdTransactionsLink);
       break;
 
     case 'transactions/updated':
       // Refetch specific transactions that were modified
-      await updateTransactions(transactionIds);
+      await updateTransactions(item, transactionIds);
       break;
 
     case 'transactions/deleted':
-      // Delete specific transactions from your database
-      await deleteTransactions(transactionIds);
+      // Delete specific transactions, scoped to this Item and its owner
+      await deleteTransactions(item, transactionIds);
       break;
   }
 }
 
+const PLUGGY_API_ORIGIN = 'https://api.pluggy.ai';
+
 // Fetch new transactions using the webhook-provided link
-async function syncNewTransactions(createdTransactionsLink: string) {
-  const response = await fetch(createdTransactionsLink, {
+async function syncNewTransactions(item: StoredItem, accountId: string, createdTransactionsLink: string) {
+  // Never send the API key to a URL you have not checked
+  const url = new URL(createdTransactionsLink);
+  if (url.protocol !== 'https:' || url.origin !== PLUGGY_API_ORIGIN) {
+    throw new Error('Untrusted createdTransactionsLink');
+  }
+
+  const response = await fetch(url, {
     headers: { 'X-API-KEY': process.env.PLUGGY_API_KEY },
+    redirect: 'error', // a redirect would forward the API key elsewhere
   });
   const { results } = await response.json();
-  await db.transactions.createMany(results);
+  await db.transactions.createMany(
+    results
+      .filter((t) => t.accountId === accountId)
+      .map((t) => ({ ...t, itemId: item.id, userId: item.userId }))
+  );
 }
 
 // Refetch and update specific transactions
-async function updateTransactions(transactionIds: string[]) {
+async function updateTransactions(item: StoredItem, transactionIds: string[]) {
   for (const id of transactionIds) {
     const transaction = await client.fetchTransaction(id);
-    await db.transactions.upsert({
-      where: { id },
-      update: transaction,
-      create: transaction,
+    await db.transactions.updateMany({
+      where: { id, itemId: item.id, userId: item.userId },
+      data: transaction,
     });
   }
 }
 
-// Delete specific transactions
-async function deleteTransactions(transactionIds: string[]) {
+// Delete specific transactions - never by id alone
+async function deleteTransactions(item: StoredItem, transactionIds: string[]) {
   await db.transactions.deleteMany({
-    where: { id: { in: transactionIds } },
+    where: { id: { in: transactionIds }, itemId: item.id, userId: item.userId },
   });
 }
 ```
+
+> **Webhook authentication:** generate a signing secret in the Dashboard and verify `X-Pluggy-Signature` on every request, as above. If you register webhooks via the API, you can also configure custom `headers` (e.g. a shared secret in `Authorization`) and check them, but those are not sent for a `webhookUrl` set on an Item or Connect Token. Pluggy's source IP and the payload's `clientId` are useful filters, not authentication.
 
 ### Data Events
 
@@ -208,10 +260,13 @@ A delivery is considered failed if:
 
 ### Best Practices
 
-1. **Respond quickly**: Return 200 within 5 seconds
-2. **Process async**: Queue heavy work for background processing
-3. **Idempotency**: Use `eventId` to handle duplicate deliveries
-4. **Fetch fresh data**: After receiving webhook, call `GET /items/{id}` for latest state
+1. **Authenticate the sender**: Verify `X-Pluggy-Signature` before acknowledging or queuing, and answer `401` otherwise
+2. **Respond quickly**: Return 200 within 5 seconds
+3. **Process async**: Queue heavy work for background processing
+4. **Idempotency**: Use `eventId` to handle duplicate deliveries
+5. **Treat the body as a hint**: Re-fetch the Item and transactions from the API (`GET /items/{id}`) for the Item you stored for that user
+6. **Scope writes**: Update or delete local rows by Item and owner, never by a transaction ID alone
+7. **Protect the API key**: Only send `X-API-KEY` to `https://api.pluggy.ai`; check `createdTransactionsLink` and fetch it with `redirect: 'error'`
 
 ### Important: Do NOT Poll or Batch Update
 

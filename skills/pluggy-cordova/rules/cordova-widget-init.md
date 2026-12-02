@@ -42,12 +42,10 @@ document.addEventListener('deviceready', onDeviceReady, false);
 
 function onDeviceReady() {
   // Fetch a connect token from YOUR backend, then construct the widget.
+  // The backend sets clientUserId from the user's session, not from the device.
   fetch('https://your-backend.example.com/api/token', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      options: { clientUserId: currentUserId() },
-    }),
+    headers: { Authorization: `Bearer ${currentUserSessionToken()}` },
   })
     .then((r) => r.json())
     .then(({ accessToken }) => {

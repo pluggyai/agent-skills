@@ -42,6 +42,7 @@ async function createPayment(orderId: string, amount: number) {
     data: {
       orderId,
       paymentRequestId: paymentRequest.id,
+      recipientId,
       amount,
       status: 'CREATED',
     },
@@ -50,47 +51,62 @@ async function createPayment(orderId: string, amount: number) {
   return paymentRequest;
 }
 
-// Handle status updates via webhook
-app.post('/webhooks/pluggy/payments', async (req, res) => {
-  const { event, data } = req.body;
+// Handle status updates via webhook.
+// Verify X-Pluggy-Signature first (see the pluggy-integration webhook-setup rule).
+app.post('/webhooks/pluggy/payments', verifyPluggyWebhook, async (req, res) => {
+  res.status(200).json({ received: true });
 
-  switch (event) {
-    case 'payment/completed':
-      await handlePaymentCompleted(data.payment);
+  // The body is only a hint: look up OUR payment row, then re-fetch from the API
+  const payment = await db.payments.findUnique({
+    where: { paymentRequestId: req.body.paymentRequestId },
+  });
+  if (!payment) return;
+
+  const paymentRequest = await client.fetchPaymentRequest(payment.paymentRequestId);
+
+  switch (paymentRequest.status) {
+    case 'COMPLETED':
+      await handlePaymentCompleted(payment, paymentRequest);
       break;
-    case 'payment/failed':
-      await handlePaymentFailed(data.payment);
-      break;
-    case 'payment/cancelled':
-      await handlePaymentCancelled(data.payment);
+    case 'ERROR':
+    case 'CANCELED':
+      await handlePaymentFailed(payment, paymentRequest);
       break;
   }
-
-  res.status(200).json({ received: true });
 });
 
-async function handlePaymentCompleted(payment: Payment) {
-  await db.payments.update({
-    where: { paymentRequestId: payment.requestId },
-    data: { status: 'COMPLETED', completedAt: new Date() },
-  });
+async function handlePaymentCompleted(payment: StoredPayment, paymentRequest: PaymentRequest) {
+  // Check what was actually paid against what we asked for
+  if (
+    paymentRequest.amount !== payment.amount ||
+    paymentRequest.recipientId !== payment.recipientId
+  ) {
+    await flagForReview(payment, paymentRequest);
+    return;
+  }
 
-  // Fulfill the order
-  await db.orders.update({
-    where: { id: payment.orderId },
-    data: { status: 'PAID' },
-  });
+  await db.$transaction([
+    db.payments.update({
+      where: { id: payment.id },
+      data: { status: 'COMPLETED', completedAt: new Date() },
+    }),
+    // orderId comes from the stored payment row, never from the webhook body
+    db.orders.updateMany({
+      where: { id: payment.orderId, status: { not: 'PAID' } },
+      data: { status: 'PAID' },
+    }),
+  ]);
 
   // Notify customer
   await sendPaymentConfirmation(payment);
 }
 
-async function handlePaymentFailed(payment: Payment) {
+async function handlePaymentFailed(payment: StoredPayment, paymentRequest: PaymentRequest) {
   await db.payments.update({
-    where: { paymentRequestId: payment.requestId },
+    where: { id: payment.id },
     data: {
       status: 'FAILED',
-      failureReason: payment.error?.message,
+      failureReason: paymentRequest.status,
     },
   });
 
