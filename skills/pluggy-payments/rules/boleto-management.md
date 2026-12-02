@@ -147,14 +147,15 @@ app.post('/webhooks/pluggy/boleto', verifyPluggyWebhook, async (req, res) => {
   if (!stored) return;
 
   const boleto = await client.fetchBoleto(stored.boletoId);
-  if (boleto.status !== 'PAID' || boleto.paidAmount < stored.amount) return;
+  // A boleto can reach PAID after a short payment: require amountPaid and compare it
+  if (boleto.status !== 'PAID' || boleto.amountPaid == null || boleto.amountPaid < stored.amount) return;
 
   // Idempotent: the PENDING → PAID transition and the fulfillment claim commit together,
   // so duplicate or replayed deliveries never fulfill the order twice.
   await db.$transaction(async (tx) => {
     const { count } = await tx.boletos.updateMany({
       where: { id: stored.id, status: 'PENDING' },
-      data: { status: 'PAID', paidAt: new Date(boleto.paidAt), paidAmount: boleto.paidAmount },
+      data: { status: 'PAID', paidAt: new Date(boleto.paidAt), paidAmount: boleto.amountPaid },
     });
     if (count === 0) return; // already processed
 

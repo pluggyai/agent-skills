@@ -79,9 +79,20 @@ import { createHmac, timingSafeEqual } from 'crypto';
 // The signature is computed over the raw body, so disable the JSON body parser
 export const config = { api: { bodyParser: false } };
 
-async function readRawBody(req): Promise<Buffer> {
+// Disabling the parser also drops its 1 MB limit: cap the unauthenticated body yourself
+const MAX_BODY_BYTES = 1024 * 1024;
+
+async function readRawBody(req): Promise<Buffer | null> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      req.destroy(); // stop reading; nothing past the limit is buffered
+      return null;
+    }
+    chunks.push(chunk);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -107,6 +118,9 @@ export default async function handler(req, res) {
 
   // Authenticate the sender BEFORE acknowledging or queuing anything
   const rawBody = await readRawBody(req);
+  if (!rawBody) {
+    return res.status(413).json({ error: 'Payload too large' });
+  }
   if (!verifyPluggySignature(rawBody, req.headers['x-pluggy-signature'])) {
     return res.status(401).json({ error: 'Invalid signature' });
   }
