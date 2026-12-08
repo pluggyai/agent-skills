@@ -26,6 +26,7 @@ const boleto = await generateBoleto({
 interface BoletoRequest {
   amount: number;
   customerId: string;
+  orderId: string;
   dueDate: Date;
   description: string;
 }
@@ -54,6 +55,7 @@ async function createBoleto(request: BoletoRequest) {
       amount: request.amount,
       dueDate: request.dueDate,
       customerId: request.customerId,
+      orderId: request.orderId,
       status: 'PENDING',
       pdfUrl: boleto.pdfUrl,
     },
@@ -135,25 +137,34 @@ async function handleExpiredBoletos() {
 **Track Boleto payment:**
 
 ```typescript
-// Webhook handler for Boleto payment
-app.post('/webhooks/pluggy/boleto', async (req, res) => {
-  const { event, data } = req.body;
-
-  if (event === 'boleto/paid') {
-    await db.boletos.update({
-      where: { boletoId: data.boleto.id },
-      data: {
-        status: 'PAID',
-        paidAt: new Date(data.boleto.paidAt),
-        paidAmount: data.boleto.paidAmount,
-      },
-    });
-
-    // Fulfill order
-    await fulfillOrder(data.boleto.orderId);
-  }
-
+// Webhook handler for Boleto payment.
+// Verify X-Pluggy-Signature first (see the pluggy-integration webhook-setup rule).
+app.post('/webhooks/pluggy/boleto', verifyPluggyWebhook, async (req, res) => {
   res.status(200).json({ received: true });
+
+  // The body is only a hint: load OUR boleto row and re-fetch it from the API
+  const stored = await db.boletos.findUnique({ where: { boletoId: req.body.data?.boleto?.id } });
+  if (!stored) return;
+
+  const boleto = await client.fetchBoleto(stored.boletoId);
+  // A boleto can reach PAID after a short payment: require amountPaid and compare it
+  if (boleto.status !== 'PAID' || boleto.amountPaid == null || boleto.amountPaid < stored.amount) return;
+
+  // Idempotent: the PENDING → PAID transition and the fulfillment claim commit together,
+  // so duplicate or replayed deliveries never fulfill the order twice.
+  await db.$transaction(async (tx) => {
+    const { count } = await tx.boletos.updateMany({
+      where: { id: stored.id, status: 'PENDING' },
+      data: { status: 'PAID', paidAt: new Date(boleto.paidAt), paidAmount: boleto.amountPaid },
+    });
+    if (count === 0) return; // already processed
+
+    // fulfillments.boletoId is UNIQUE; orderId comes from the stored row, not the webhook
+    await tx.fulfillments.create({
+      data: { boletoId: stored.boletoId, orderId: stored.orderId, status: 'QUEUED' },
+    });
+  });
+  // A worker picks up QUEUED fulfillments and marks each one DONE when it finishes.
 });
 ```
 

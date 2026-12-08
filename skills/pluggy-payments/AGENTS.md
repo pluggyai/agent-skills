@@ -2,7 +2,7 @@
 
 This document contains all rules for payment initiation with pix, boleto, and smart transfers.
 
-> **Generated:** 2026-01-24
+> **Generated:** 2026-12-02
 > **Total Rules:** 6
 
 ## Table of Contents
@@ -300,6 +300,7 @@ async function createPayment(orderId: string, amount: number) {
     data: {
       orderId,
       paymentRequestId: paymentRequest.id,
+      recipientId,
       amount,
       status: 'CREATED',
     },
@@ -308,47 +309,62 @@ async function createPayment(orderId: string, amount: number) {
   return paymentRequest;
 }
 
-// Handle status updates via webhook
-app.post('/webhooks/pluggy/payments', async (req, res) => {
-  const { event, data } = req.body;
+// Handle status updates via webhook.
+// Verify X-Pluggy-Signature first (see the pluggy-integration webhook-setup rule).
+app.post('/webhooks/pluggy/payments', verifyPluggyWebhook, async (req, res) => {
+  res.status(200).json({ received: true });
 
-  switch (event) {
-    case 'payment/completed':
-      await handlePaymentCompleted(data.payment);
+  // The body is only a hint: look up OUR payment row, then re-fetch from the API
+  const payment = await db.payments.findUnique({
+    where: { paymentRequestId: req.body.paymentRequestId },
+  });
+  if (!payment) return;
+
+  const paymentRequest = await client.fetchPaymentRequest(payment.paymentRequestId);
+
+  switch (paymentRequest.status) {
+    case 'COMPLETED':
+      await handlePaymentCompleted(payment, paymentRequest);
       break;
-    case 'payment/failed':
-      await handlePaymentFailed(data.payment);
-      break;
-    case 'payment/cancelled':
-      await handlePaymentCancelled(data.payment);
+    case 'ERROR':
+    case 'CANCELED':
+      await handlePaymentFailed(payment, paymentRequest);
       break;
   }
-
-  res.status(200).json({ received: true });
 });
 
-async function handlePaymentCompleted(payment: Payment) {
-  await db.payments.update({
-    where: { paymentRequestId: payment.requestId },
-    data: { status: 'COMPLETED', completedAt: new Date() },
-  });
+async function handlePaymentCompleted(payment: StoredPayment, paymentRequest: PaymentRequest) {
+  // Check what was actually paid against what we asked for
+  if (
+    paymentRequest.amount !== payment.amount ||
+    paymentRequest.recipientId !== payment.recipientId
+  ) {
+    await flagForReview(payment, paymentRequest);
+    return;
+  }
 
-  // Fulfill the order
-  await db.orders.update({
-    where: { id: payment.orderId },
-    data: { status: 'PAID' },
-  });
+  await db.$transaction([
+    db.payments.update({
+      where: { id: payment.id },
+      data: { status: 'COMPLETED', completedAt: new Date() },
+    }),
+    // orderId comes from the stored payment row, never from the webhook body
+    db.orders.updateMany({
+      where: { id: payment.orderId, status: { not: 'PAID' } },
+      data: { status: 'PAID' },
+    }),
+  ]);
 
   // Notify customer
   await sendPaymentConfirmation(payment);
 }
 
-async function handlePaymentFailed(payment: Payment) {
+async function handlePaymentFailed(payment: StoredPayment, paymentRequest: PaymentRequest) {
   await db.payments.update({
-    where: { paymentRequestId: payment.requestId },
+    where: { id: payment.id },
     data: {
       status: 'FAILED',
-      failureReason: payment.error?.message,
+      failureReason: paymentRequest.status,
     },
   });
 
@@ -752,6 +768,7 @@ const boleto = await generateBoleto({
 interface BoletoRequest {
   amount: number;
   customerId: string;
+  orderId: string;
   dueDate: Date;
   description: string;
 }
@@ -780,6 +797,7 @@ async function createBoleto(request: BoletoRequest) {
       amount: request.amount,
       dueDate: request.dueDate,
       customerId: request.customerId,
+      orderId: request.orderId,
       status: 'PENDING',
       pdfUrl: boleto.pdfUrl,
     },
@@ -861,25 +879,34 @@ async function handleExpiredBoletos() {
 **Track Boleto payment:**
 
 ```typescript
-// Webhook handler for Boleto payment
-app.post('/webhooks/pluggy/boleto', async (req, res) => {
-  const { event, data } = req.body;
-
-  if (event === 'boleto/paid') {
-    await db.boletos.update({
-      where: { boletoId: data.boleto.id },
-      data: {
-        status: 'PAID',
-        paidAt: new Date(data.boleto.paidAt),
-        paidAmount: data.boleto.paidAmount,
-      },
-    });
-
-    // Fulfill order
-    await fulfillOrder(data.boleto.orderId);
-  }
-
+// Webhook handler for Boleto payment.
+// Verify X-Pluggy-Signature first (see the pluggy-integration webhook-setup rule).
+app.post('/webhooks/pluggy/boleto', verifyPluggyWebhook, async (req, res) => {
   res.status(200).json({ received: true });
+
+  // The body is only a hint: load OUR boleto row and re-fetch it from the API
+  const stored = await db.boletos.findUnique({ where: { boletoId: req.body.data?.boleto?.id } });
+  if (!stored) return;
+
+  const boleto = await client.fetchBoleto(stored.boletoId);
+  // A boleto can reach PAID after a short payment: require amountPaid and compare it
+  if (boleto.status !== 'PAID' || boleto.amountPaid == null || boleto.amountPaid < stored.amount) return;
+
+  // Idempotent: the PENDING → PAID transition and the fulfillment claim commit together,
+  // so duplicate or replayed deliveries never fulfill the order twice.
+  await db.$transaction(async (tx) => {
+    const { count } = await tx.boletos.updateMany({
+      where: { id: stored.id, status: 'PENDING' },
+      data: { status: 'PAID', paidAt: new Date(boleto.paidAt), paidAmount: boleto.amountPaid },
+    });
+    if (count === 0) return; // already processed
+
+    // fulfillments.boletoId is UNIQUE; orderId comes from the stored row, not the webhook
+    await tx.fulfillments.create({
+      data: { boletoId: stored.boletoId, orderId: stored.orderId, status: 'QUEUED' },
+    });
+  });
+  // A worker picks up QUEUED fulfillments and marks each one DONE when it finishes.
 });
 ```
 

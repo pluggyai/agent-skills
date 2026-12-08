@@ -51,18 +51,22 @@ The current webhook documentation lacks:
 
 ## Webhook Security
 
-To verify webhook authenticity, validate the `X-Pluggy-Signature` header:
+To verify webhook authenticity, validate the `X-Pluggy-Signature` header (`t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`) before acknowledging or queuing the event:
 
 \`\`\`typescript
-import { createHmac } from 'crypto';
+import { createHmac, timingSafeEqual } from 'crypto';
 
-function verifyWebhookSignature(payload: string, signature: string, secret: string): boolean {
-  const expectedSignature = createHmac('sha256', secret)
-    .update(payload)
-    .digest('hex');
-  return signature === expectedSignature;
+function verifyWebhookSignature(rawBody: Buffer, header: string, secret: string): boolean {
+  const parts = Object.fromEntries(header.split(',').map((p) => p.split('=')));
+  const t = Number(parts.t);
+  if (!t || Math.abs(Date.now() / 1000 - t) > 300) return false; // reject replays
+  const expected = createHmac('sha256', secret).update(`${t}.${rawBody}`).digest();
+  const received = Buffer.from(parts.v1 ?? '', 'hex');
+  return received.length === expected.length && timingSafeEqual(received, expected);
 }
 \`\`\`
+
+Treat the payload as a hint: re-fetch the Item, transactions or payment from the API, and scope local writes to the Item and user you stored.
 
 ## Retry Policy
 

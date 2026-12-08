@@ -23,11 +23,15 @@ const connectToken = await client.createConnectToken();
 
 ```typescript
 // Backend: Generate connect token for specific Item
-app.post('/api/pluggy/connect-token/:itemId', async (req, res) => {
-  const { itemId } = req.params;
+app.post('/api/pluggy/connect-token/:itemId', requireAuth, async (req, res) => {
+  // Only the user who owns the Item may get a token that updates it
+  const item = await db.items.findFirst({
+    where: { pluggyItemId: req.params.itemId, userId: req.user.id },
+  });
+  if (!item) return res.status(404).json({ error: 'Item not found' });
 
   // Pass itemId to update existing connection
-  const connectToken = await client.createConnectToken(itemId);
+  const connectToken = await client.createConnectToken(item.pluggyItemId);
 
   res.json({ accessToken: connectToken.accessToken });
 });
@@ -40,7 +44,10 @@ function UpdateConnection({ itemId }: { itemId: string }) {
 
   useEffect(() => {
     async function getUpdateToken() {
-      const response = await fetch(`/api/pluggy/connect-token/${itemId}`);
+      const response = await fetch(`/api/pluggy/connect-token/${itemId}`, {
+        method: 'POST',
+        credentials: 'include', // sends the user's session to requireAuth
+      });
       const { accessToken } = await response.json();
       setConnectToken(accessToken);
     }
