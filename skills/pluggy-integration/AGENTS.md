@@ -2,7 +2,7 @@
 
 This document contains all rules for core pluggy integration patterns and best practices.
 
-> **Generated:** 2026-12-02
+> **Generated:** 2026-12-11
 > **Total Rules:** 9
 
 ## Table of Contents
@@ -615,31 +615,64 @@ app.delete('/api/connections/:itemId', async (req, res) => {
 
 **Handling deletion in bulk (user account deletion):**
 
+Only drop a local Item mapping once Pluggy confirmed its deletion. If you discard the Item ID after a failed `DELETE` (expired credentials, network error, 5xx), the Item keeps existing and auto-syncing in Pluggy, and you no longer know which user it belongs to or how to delete it.
+
+**Incorrect (dropping every mapping regardless of the result):**
+
 ```typescript
+// Wrong: errors are swallowed and all mappings are deleted anyway
+await Promise.all(
+  connections.map((conn) =>
+    client.deleteItem(conn.itemId).catch((error) => console.error(error))
+  )
+);
+await db.connections.deleteMany({ where: { userId } });
+// Any Item whose DELETE failed is now orphaned in Pluggy
+```
+
+**Correct (remove each mapping only after its deletion succeeds):**
+
+```typescript
+function isNotFound(error: unknown): boolean {
+  // The SDK rejects with the API error body, e.g. { code: 404, message: '...' }
+  return (error as { code?: number })?.code === 404;
+}
+
 async function deleteUserData(userId: string) {
-  // Get all user connections
   const connections = await db.connections.findMany({
     where: { userId },
   });
 
-  // Delete each Item from Pluggy
-  const deletionPromises = connections.map(async (conn) => {
-    try {
-      await client.deleteItem(conn.itemId);
-    } catch (error) {
-      // Log but continue - Item may already be deleted
-      console.error(`Failed to delete Item ${conn.itemId}:`, error);
-    }
-  });
+  const results = await Promise.allSettled(
+    connections.map(async (conn) => {
+      try {
+        await client.deleteItem(conn.itemId);
+      } catch (error) {
+        // 404: the Item is already gone, safe to drop the mapping
+        if (!isNotFound(error)) throw error;
+      }
+      // Deletion confirmed: now it is safe to forget this Item
+      await db.connections.delete({ where: { id: conn.id } });
+    })
+  );
 
-  await Promise.all(deletionPromises);
+  const failed = connections.filter((_, i) => results[i].status === 'rejected');
 
-  // Clean up local database
-  await db.connections.deleteMany({
-    where: { userId },
-  });
+  if (failed.length > 0) {
+    // Keep these mappings and retry later (e.g. a scheduled job or queue)
+    await db.connections.updateMany({
+      where: { id: { in: failed.map((conn) => conn.id) } },
+      data: { pendingDeletion: true },
+    });
+    throw new Error(
+      `Deleted ${connections.length - failed.length}/${connections.length} Items; ` +
+        `${failed.length} pending retry`
+    );
+  }
 }
 ```
+
+Retry the mappings flagged `pendingDeletion` until each `DELETE` succeeds or returns 404, and only then complete the user's account deletion.
 
 ### What Gets Deleted
 

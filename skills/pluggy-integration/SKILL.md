@@ -75,6 +75,7 @@ Each rule file contains:
 4. Webhook notifies when sync completes
 5. Backend retrieves data using API Key
 6. Pluggy auto-syncs daily; webhook triggers data refresh
+7. On consent revocation, delete the Item; drop your local mapping only after Pluggy confirms the deletion (or returns 404), and retry failures (see `item-delete`)
 
 ## Full Compiled Document
 
